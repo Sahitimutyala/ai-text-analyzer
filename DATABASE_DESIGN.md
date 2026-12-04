@@ -2,7 +2,7 @@
 
 A step-by-step guide to designing a database for this app, using the app's real code as the example.
 
-> **Nothing in this document is built yet.** The app has **no database, no user accounts and no sign-in** today. History is saved only in the browser's localStorage. Everything marked **[Proposed]** is a plan for a future stage. Everything marked **[Exists today]** describes the code as it is now.
+> **Status.** The **PostgreSQL database now exists** on Supabase. Its tables are created from [`db/schema.sql`](db/schema.sql) with `npm run db:setup` (see [section 10](#10-the-design-in-postgresql-proposed)). **The app doesn't use it yet:** history is still saved in the browser's localStorage, and there are **no user accounts or sign-in**. Everything marked **[Proposed]** is a plan for a future stage. Everything marked **[Exists today]** describes the code as it is now.
 
 **How to read this document.** Each section starts with a **"Think first"** question. Try to answer it yourself before reading on. Then read the explanation, which uses examples from this app. Every section ends with a one-line **Takeaway**. There are 10 check-your-understanding questions at the end.
 
@@ -527,6 +527,15 @@ db.analyses.deleteMany({ userId: me });
 > **Think first:** a table cell holds one value. Where do the nested `result` fields and the `topics` list go?
 
 In PostgreSQL we **flatten** `result` into separate columns (`summary`, `sentiment`, …), and store `topics` in a PostgreSQL **array** column.
+
+> **[Exists today] The tables are now set up.** They're in a Supabase PostgreSQL 17 database, created by [`db/schema.sql`](db/schema.sql). Run `npm run db:setup`. It's safe to run again, and afterwards it runs 18 checks (structure, relationships, operations, rejected bad data) inside a transaction that is rolled back, so no test data is left. **The app doesn't read or write these tables yet.** Connecting it is the next stage.
+>
+> **Improvements made while building it**, compared with the example below:
+> - **Emails are unique ignoring case:** a unique index on `lower(email)`. A plain `UNIQUE` would allow `Asha@x.com` and `asha@x.com` as two users.
+> - **More rules enforced by the database:** 1 to 5 `topics`, `summary` and `suggested_response` can't be blank, and a basic email format check. They match what `lib/analyzer.ts` already guarantees.
+> - **Row Level Security switched on, with no policies.** Supabase automatically publishes `public` tables through a REST API that anyone with the project's public key can call. RLS without policies blocks that API completely, while our server, which connects as the database owner, can still use the tables. Per-user policies (`user_id = auth.uid()`) come with sign-in.
+> - **Comments on tables and columns**, so they explain themselves in Supabase's Table Editor.
+> - `users.id` is a normal `uuid`, so when Supabase Auth is added, each row can be given the same id as its `auth.users` account.
 
 ### Example table structure
 
