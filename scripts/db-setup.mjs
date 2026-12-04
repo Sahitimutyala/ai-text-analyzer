@@ -18,7 +18,9 @@ if (!url) {
 // Supabase requires an encrypted (SSL) connection.
 // rejectUnauthorized: false = encrypt, but don't verify Supabase's certificate,
 // because it's signed by Supabase's own certificate authority, not a public one.
-const client = new pg.Client({ connectionString: url, ssl: { rejectUnauthorized: false } });
+// A PostgreSQL on your own computer (localhost) usually has no SSL.
+const isLocal = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
+const client = new pg.Client({ connectionString: url, ssl: isLocal ? false : { rejectUnauthorized: false } });
 
 let passed = 0;
 let failed = 0;
@@ -56,14 +58,21 @@ try {
   const { rows: tables } = await client.query(`
     select c.relname as name, c.relrowsecurity as rls
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = 'public' and c.relname in ('users', 'analyses') and c.relkind = 'r'`);
-  check("tables users and analyses exist", tables.length === 2);
-  check("row level security is on for both", tables.every((t) => t.rls));
+    where n.nspname = 'public' and c.relname in ('users', 'analyses', 'sessions') and c.relkind = 'r'`);
+  check("tables users, analyses and sessions exist", tables.length === 3);
+  check("row level security is on for all three", tables.length === 3 && tables.every((t) => t.rls));
 
-  const { rows: fk } = await client.query(`
-    select confdeltype from pg_constraint
-    where conrelid = 'public.analyses'::regclass and contype = 'f'`);
-  check("analyses.user_id is a foreign key to users, with ON DELETE CASCADE", fk.length === 1 && fk[0].confdeltype === "c");
+  for (const table of ["analyses", "sessions"]) {
+    const { rows: fk } = await client.query(`
+      select confdeltype from pg_constraint
+      where conrelid = $1::regclass and contype = 'f'`, [`public.${table}`]);
+    check(`${table}.user_id is a foreign key to users, with ON DELETE CASCADE`, fk.length === 1 && fk[0].confdeltype === "c");
+  }
+
+  const { rows: [pw] } = await client.query(`
+    select is_nullable from information_schema.columns
+    where table_schema = 'public' and table_name = 'users' and column_name = 'password_hash'`);
+  check("users.password_hash exists and is required", pw?.is_nullable === "NO");
 
   const { rows: cols } = await client.query(`
     select column_name, data_type, is_nullable from information_schema.columns
@@ -74,11 +83,13 @@ try {
   console.log("\n3. Operations (inside a transaction that is rolled back)");
   await client.query("begin");
 
-  const { rows: [asha] } = await client.query(
-    "insert into users (email, name) values ($1, $2) returning id", ["asha@example.com", "Asha"]);
-  const { rows: [ben] } = await client.query(
-    "insert into users (email, name) values ($1, $2) returning id", ["ben@example.com", "Ben"]);
+  const newUser = "insert into users (email, name, password_hash) values ($1, $2, 'test-hash') returning id";
+  const { rows: [asha] } = await client.query(newUser, ["asha@example.com", "Asha"]);
+  const { rows: [ben] } = await client.query(newUser, ["ben@example.com", "Ben"]);
   check("create users", Boolean(asha.id && ben.id));
+  await client.query(
+    "insert into sessions (user_id, token_hash, expires_at) values ($1, 'test-token-hash', now() + interval '7 days')",
+    [ben.id]);
 
   const insert = `insert into analyses (user_id, text, summary, sentiment, topics, suggested_response, model)
                   values ($1, $2, $3, $4, $5, $6, 'gpt-5.5') returning id, created_at`;
@@ -108,9 +119,10 @@ try {
   check("Asha deletes her own analysis (1 row deleted)", deleted === 1);
 
   await client.query("delete from users where id = $1", [ben.id]);
-  const { rows: [{ count }] } = await client.query(
-    "select count(*)::int as count from analyses where user_id = $1", [ben.id]);
-  check("deleting Ben also deleted his analyses (cascade)", count === 0);
+  const { rows: [left0] } = await client.query(
+    `select (select count(*) from analyses where user_id = $1)::int as a,
+            (select count(*) from sessions where user_id = $1)::int as s`, [ben.id]);
+  check("deleting Ben also deleted his analyses and sessions (cascade)", left0.a === 0 && left0.s === 0);
 
   console.log("\n4. Bad data is refused by the database");
   await expectRejected("sentiment 'Happy'", insert,
@@ -123,8 +135,10 @@ try {
     [asha.id, "x", "   ", "Neutral", ["T"], "r"]);
   await expectRejected("analysis for a user that doesn't exist",
     insert, ["00000000-0000-0000-0000-000000000000", "x", "s", "Neutral", ["T"], "r"]);
-  await expectRejected("same email in different case", "insert into users (email) values ($1)",
-    ["ASHA@example.com"]);
+  await expectRejected("same email in different case",
+    "insert into users (email, password_hash) values ($1, 'x')", ["ASHA@example.com"]);
+  await expectRejected("user without a password hash",
+    "insert into users (email) values ($1)", ["carl@example.com"]);
 
   await client.query("rollback");
   const { rows: [left] } = await client.query(

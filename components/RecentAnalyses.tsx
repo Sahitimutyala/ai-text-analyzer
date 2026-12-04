@@ -1,26 +1,23 @@
-// The "Recent Analyses" section: the last five saved analyses.
-// Like the other components, it only displays data and reports clicks to the
-// parent (page.tsx). It doesn't read or write localStorage itself.
-//
-// The search box, sentiment filter and sort order are "view" state: they only
-// change what is SHOWN. They live here, and the saved list (`items`) is never changed.
+// The "Recent Analyses" section: the signed-in user's saved analyses.
+// Like the other components, it only displays data and reports clicks/typing to
+// the parent. It doesn't fetch anything itself: the search, filter and sort
+// choices go up to the page, which asks the server (and the server asks
+// PostgreSQL) for the matching list.
 
-import { useState } from "react";
-import type { HistoryItem } from "@/lib/history";
-import { MAX_HISTORY } from "@/lib/history";
-import {
-  DEFAULT_VIEW,
-  filterAndSortHistory,
-  type HistoryView,
-  type SentimentFilter,
-  type SortOrder,
-} from "@/lib/historyFilters";
+import type { HistoryItem, HistoryView, SentimentFilter, SortOrder } from "@/lib/types";
 import SentimentBadge from "./SentimentBadge";
 
 const FILTERS: SentimentFilter[] = ["All", "Positive", "Negative", "Neutral"];
 
 interface RecentAnalysesProps {
-  items: HistoryItem[];
+  items: HistoryItem[]; // the matching analyses from the server (at most HISTORY_PAGE_SIZE)
+  total: number; // how many match in total
+  view: HistoryView; // current search text, sentiment filter and sort
+  onViewChange: (change: Partial<HistoryView>) => void;
+  isLoading: boolean; // a request is in progress
+  isFirstLoad: boolean; // nothing has loaded yet
+  error: string | null; // why loading/deleting failed
+  onRetry: () => void;
   selectedId: string | null; // the item currently shown in the results section
   disabled: boolean; // true while a new analysis is running
   onSelect: (item: HistoryItem) => void;
@@ -37,22 +34,27 @@ function formatDate(iso: string): string {
 
 export default function RecentAnalyses({
   items,
+  total,
+  view,
+  onViewChange,
+  isLoading,
+  isFirstLoad,
+  error,
+  onRetry,
   selectedId,
   disabled,
   onSelect,
   onDelete,
   onClear,
 }: RecentAnalysesProps) {
-  const [view, setView] = useState<HistoryView>(DEFAULT_VIEW);
-  const update = (change: Partial<HistoryView>) => setView((v) => ({ ...v, ...change }));
-
-  // Recalculated on every render from the saved list + the current choices.
-  // Search, filter and sort all apply together.
-  const visible = filterAndSortHistory(items, view);
+  const isFiltering = view.query.trim() !== "" || view.sentiment !== "All";
+  // Show the controls once anything is saved, and keep them while a search is active.
+  const showControls = total > 0 || isFiltering;
 
   return (
     <section
       aria-labelledby="recent-analyses-heading"
+      aria-busy={isLoading}
       className="mt-8 rounded-2xl border border-pink-200 bg-white p-5 shadow-sm dark:border-pink-800 dark:bg-pink-900"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -64,12 +66,12 @@ export default function RecentAnalyses({
             Recent Analyses
           </h2>
           <p className="text-xs text-pink-900/60 dark:text-pink-200/70">
-            The last {MAX_HISTORY} are saved in this browser only. Click one to view it again
-            without calling the AI.
+            Saved to your account, so they&apos;re here on any device you sign in on. Click one
+            to view it again without calling the AI.
           </p>
         </div>
 
-        {items.length > 0 && (
+        {total > 0 && !isFiltering && (
           <button
             type="button"
             onClick={onClear}
@@ -81,7 +83,7 @@ export default function RecentAnalyses({
         )}
       </div>
 
-      {items.length > 0 && (
+      {showControls && (
         <div className="mb-4 flex flex-col gap-3">
           {/* Search + sort: stacked on phones, side by side from "sm" up. */}
           <div className="flex flex-col gap-2 sm:flex-row">
@@ -92,8 +94,9 @@ export default function RecentAnalyses({
               id="history-search"
               type="search"
               value={view.query}
-              onChange={(e) => update({ query: e.target.value })}
+              onChange={(e) => onViewChange({ query: e.target.value })}
               placeholder="Search text or summary…"
+              maxLength={200}
               className="min-w-0 flex-1 rounded-xl border border-pink-300 bg-pink-50 px-3 py-2 text-sm text-pink-800 outline-none transition placeholder:text-pink-400 focus:border-amber-500 focus:ring-2 focus:ring-amber-200 dark:border-pink-700 dark:bg-pink-950 dark:text-pink-100 dark:focus:ring-amber-900"
             />
             <label htmlFor="history-sort" className="sr-only">
@@ -102,7 +105,7 @@ export default function RecentAnalyses({
             <select
               id="history-sort"
               value={view.sort}
-              onChange={(e) => update({ sort: e.target.value as SortOrder })}
+              onChange={(e) => onViewChange({ sort: e.target.value as SortOrder })}
               className="rounded-xl border border-pink-300 bg-pink-50 px-3 py-2 text-sm text-pink-800 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-200 dark:border-pink-700 dark:bg-pink-950 dark:text-pink-100 dark:focus:ring-amber-900"
             >
               <option value="newest">Newest first</option>
@@ -119,7 +122,7 @@ export default function RecentAnalyses({
                   key={option}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => update({ sentiment: option })}
+                  onClick={() => onViewChange({ sentiment: option })}
                   className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
                     active
                       ? "border-amber-500 bg-amber-500 text-white dark:border-amber-400 dark:bg-amber-500"
@@ -133,30 +136,60 @@ export default function RecentAnalyses({
           </div>
 
           <p className="text-xs text-pink-900/60 dark:text-pink-200/70" aria-live="polite">
-            Showing {visible.length} of {items.length}
+            {isLoading && !isFirstLoad
+              ? "Updating…"
+              : total > items.length
+                ? `Showing the ${items.length} ${view.sort === "newest" ? "newest" : "oldest"} of ${total}. Search to find others.`
+                : `Showing ${items.length} ${items.length === 1 ? "analysis" : "analyses"}`}
           </p>
         </div>
       )}
 
-      {items.length === 0 ? (
-        <p className="rounded-xl border-2 border-dashed border-pink-200 p-6 text-center text-sm text-pink-500 dark:border-pink-700 dark:text-pink-300">
-          No saved analyses yet. Your results will appear here after you analyze some text.
-        </p>
-      ) : visible.length === 0 ? (
-        <div className="rounded-xl border-2 border-dashed border-pink-200 p-6 text-center text-sm text-pink-500 dark:border-pink-700 dark:text-pink-300">
-          <p>No saved analyses match your search or filter.</p>
-          {/* Nothing matches, so a search or filter must be active: offer a reset. */}
+      {/* Errors (loading, deleting or clearing failed) with a way to retry. */}
+      {error && (
+        <div
+          role="alert"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          <span>{error}</span>
           <button
             type="button"
-            onClick={() => update({ query: "", sentiment: "All" })}
-            className="mt-2 rounded-lg px-3 py-1.5 text-sm font-medium text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-pink-800"
+            onClick={onRetry}
+            className="rounded-lg px-3 py-1 font-medium underline-offset-2 hover:underline"
           >
-            Show all
+            Retry
           </button>
         </div>
+      )}
+
+      {isFirstLoad ? (
+        <p className="flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-pink-200 p-6 text-sm text-pink-500 dark:border-pink-700 dark:text-pink-300">
+          <span
+            aria-hidden="true"
+            className="h-4 w-4 animate-spin rounded-full border-2 border-pink-300 border-t-amber-500"
+          />
+          Loading your history…
+        </p>
+      ) : items.length === 0 && !error ? (
+        isFiltering ? (
+          <div className="rounded-xl border-2 border-dashed border-pink-200 p-6 text-center text-sm text-pink-500 dark:border-pink-700 dark:text-pink-300">
+            <p>No saved analyses match your search or filter.</p>
+            <button
+              type="button"
+              onClick={() => onViewChange({ query: "", sentiment: "All" })}
+              className="mt-2 rounded-lg px-3 py-1.5 text-sm font-medium text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-pink-800"
+            >
+              Show all
+            </button>
+          </div>
+        ) : (
+          <p className="rounded-xl border-2 border-dashed border-pink-200 p-6 text-center text-sm text-pink-500 dark:border-pink-700 dark:text-pink-300">
+            No saved analyses yet. Your results will appear here after you analyze some text.
+          </p>
+        )
       ) : (
-        <ul className="flex flex-col gap-2">
-          {visible.map((item) => {
+        <ul className={`flex flex-col gap-2 transition-opacity ${isLoading ? "opacity-60" : ""}`}>
+          {items.map((item) => {
             const isSelected = item.id === selectedId;
             return (
               <li

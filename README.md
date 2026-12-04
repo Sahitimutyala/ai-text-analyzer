@@ -7,8 +7,9 @@
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?logo=tailwindcss&logoColor=white)
 ![OpenAI](https://img.shields.io/badge/OpenAI-gpt--5.5-412991)
 ![Zod](https://img.shields.io/badge/Zod-4-3E67B1?logo=zod&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17_(Supabase)-4169E1?logo=postgresql&logoColor=white)
 
-AI Text Analyzer is a small, complete example of adding an AI model to a Next.js app the safe way. You paste an email, a review, a message or an article and click **Analyze**. The browser sends the text to the app's own API route. That route calls OpenAI on the server, where the API key lives, and asks for a reply that must match a fixed JSON schema. The page then shows four cards:
+AI Text Analyzer is a small, complete example of adding an AI model and a database to a Next.js app the safe way. You create an account, sign in, paste an email, a review, a message or an article and click **Analyze**. The browser sends the text to the app's own API route. That route calls OpenAI on the server, where the API key lives, and asks for a reply that must match a fixed JSON schema. The page then shows four cards:
 
 | Card | Example |
 |---|---|
@@ -17,11 +18,14 @@ AI Text Analyzer is a small, complete example of adding an AI model to a Next.js
 | **Main topics** | `Damaged Product` · `Late Delivery` · `Refund Request` |
 | **Suggested response** | "I'm sorry your headphones arrived late and damaged… Please send your order number and a photo so we can process your request right away." |
 
-**Skills it demonstrates:** full-stack TypeScript with the Next.js App Router · server-side LLM integration that never exposes the API key · structured outputs (JSON-schema-constrained replies, validated with Zod) · prompt design, including a defence against prompt injection · input validation and friendly error handling · a responsive UI with loading and error states.
+Every successful analysis is saved to **PostgreSQL** under your account, so your history is there after a refresh, a restart, or on another device.
+
+**Skills it demonstrates:** full-stack TypeScript with the Next.js App Router · server-side LLM integration that never exposes the API key · structured outputs (JSON-schema-constrained replies, validated with Zod) · prompt design, including a defence against prompt injection · PostgreSQL with parameterized SQL, relationships and constraints · email/password sign-in with hashed passwords and database sessions · input validation and friendly error handling · a responsive UI with loading and error states.
 
 **Contents**
 
-- **Overview:** [Why this project is interesting](#why-this-project-is-interesting) · [What you can do](#what-you-can-do) · [A request, end to end](#a-request-end-to-end) · [Analysis history](#analysis-history-localstorage) · [Architecture](#architecture) · [The prompt](#the-prompt) · [The response format](#the-response-format)
+- **Overview:** [Why this project is interesting](#why-this-project-is-interesting) · [What you can do](#what-you-can-do) · [A request, end to end](#a-request-end-to-end) · [Accounts and history](#accounts-and-history-postgresql) · [Architecture](#architecture) · [The prompt](#the-prompt) · [The response format](#the-response-format)
+- **Database docs:** [DATABASE_SETUP.md](DATABASE_SETUP.md) (how to set it up) · [DATABASE_DESIGN.md](DATABASE_DESIGN.md) (why it looks the way it does)
 - **Run & reference:** [Getting started](#getting-started) · [Environment variables](#environment-variables) · [Scripts](#scripts) · [Testing](#testing) · [Error handling](#error-handling) · [Key decisions](#key-decisions--trade-offs) · [Security](#security) · [Limitations](#limitations--possible-improvements) · [Project structure](#project-structure) · [Packages](#packages-and-why-each-is-used)
 
 ---
@@ -35,6 +39,7 @@ Calling an AI API takes one line of code. Doing it safely and reliably inside a 
 - **One function between the app and the AI.** The UI and the API route depend only on `analyzeText(text): Promise<AnalysisResult>`. Moving from mock data to OpenAI changed `lib/analyzer.ts` and none of the UI components.
 - **Fails gracefully.** Empty or oversized input is rejected before any paid call. A wrong key, a usage limit, a timeout, an outage or an unexpected AI reply each produce a clear message instead of a crash.
 - **Runs without a key.** If `OPENAI_API_KEY` isn't set, the app falls back to a local mock analyzer, so anyone can clone it and click around for free.
+- **A real database, used safely.** Accounts, sessions and history live in PostgreSQL. Every query is parameterized, every history query is limited to the signed-in user, and passwords are stored only as salted scrypt hashes.
 
 ## What you can do
 
@@ -42,17 +47,18 @@ Calling an AI API takes one line of code. Doing it safely and reliably inside a 
 - **Try an example:** one click fills the box with a sample customer complaint.
 - **See it work:** a live character counter (which turns red over the limit), an **Analyzing…** state with a spinner, then the four result cards.
 - **Read the sentiment at a glance:** a green, red or neutral badge.
-- **Revisit past results:** the **Recent Analyses** section keeps your last five analyses, with the original text, all four results and the date and time. Click one to show it again instantly, with no new AI call. Delete single items or clear the whole history. It's saved in your browser, so it survives refreshes and restarts (see [Analysis history](#analysis-history-localstorage)).
-- **Find a past analysis:** search the saved text and summaries as you type, filter by Positive, Negative or Neutral, and sort newest or oldest first. All three work together, without any AI call.
+- **Sign up and sign in:** with an email and a password. Sign out from the top of the page.
+- **Revisit past results:** **Recent Analyses** lists your saved analyses, with the original text, all four results and the date and time. Click one to show it again instantly, with no new AI call. Delete single items or clear the whole history. It's stored in PostgreSQL under your account, so it survives refreshes and restarts and follows you to other devices (see [Accounts and history](#accounts-and-history-postgresql)).
+- **Find a past analysis:** search the saved text and summaries as you type, filter by Positive, Negative or Neutral, and sort newest or oldest first. All three work together and run as one database query, without any AI call.
 - **Use it on any screen:** one column on phones, input and results side by side on large screens. It follows your system's light or dark mode.
 
 ## A request, end to end
 
 Here is what happens when you paste *"My order arrived broken and nobody replies to my emails"* and click **Analyze**:
 
-1. **Browser check.** `handleAnalyze()` in `app/page.tsx` rejects empty or whitespace-only text right away. Otherwise it turns on the loading state, which disables the button and shows the spinner, and clears any previous result.
-2. **Request to our own server.** The page sends `fetch("/api/analyze", { method: "POST", body: JSON.stringify({ text }) })`. The browser never contacts OpenAI.
-3. **Server validation.** `POST()` in `app/api/analyze/route.ts` checks that the body is valid JSON, that `text` is a non-empty string, and that it is at most 5,000 characters. If not, it returns `400` with `{ "error": "…" }` and OpenAI is never called.
+1. **Browser check.** `handleAnalyze()` in `components/Analyzer.tsx` rejects empty or whitespace-only text right away. Otherwise it turns on the loading state, which disables the button and shows the spinner, and clears any previous result.
+2. **Request to our own server.** The page sends `fetch("/api/analyze", { method: "POST", body: JSON.stringify({ text }) })`. The browser automatically includes the session cookie. It never contacts OpenAI or the database.
+3. **Who is asking, and server validation.** `POST()` in `app/api/analyze/route.ts` calls `getCurrentUser()`, which looks the session cookie up in the `sessions` table; no valid session → `401`. It then checks that the body is valid JSON, that `text` is a non-empty string, and that it is at most 5,000 characters. If not, it returns `400` with `{ "error": "…" }` and OpenAI is never called.
 4. **The AI call.** The route calls `analyzeText(text)` in `lib/analyzer.ts`, which sends one request to OpenAI's **Responses API** using `client.responses.parse()`:
    - `model`: `gpt-5.5`, or `OPENAI_MODEL` if set
    - `instructions`: the fixed system prompt (see [The prompt](#the-prompt))
@@ -60,75 +66,78 @@ Here is what happens when you paste *"My order arrived broken and nobody replies
    - `reasoning: { effort: "low" }`: a simple task, so less thinking means faster and cheaper
    - `text.format`: `zodTextFormat(AnalysisSchema, "text_analysis")`, the required JSON shape
 5. **Validation of the reply.** The SDK converts the reply from JSON and runs `AnalysisSchema.parse()` on it, then exposes it as `response.output_parsed`. `analyzeText()` trims the strings, drops empty topics and keeps at most 5.
-6. **Response to the browser.** The route returns `200` with the `AnalysisResult` JSON. If anything failed, it returns `500` with a friendly `{ "error": "…" }`. Technical details go only to the server log.
-7. **The screen updates.** `page.tsx` stores the result (or the error) in React state, a `finally` block turns the loading state off, and React renders the four cards or the error box.
-8. **The result is saved.** On success, `addToHistory()` saves the text and the result to the browser's localStorage, and the new entry appears at the top of **Recent Analyses**.
+6. **Saved to PostgreSQL.** The route calls `createAnalysis(user.id, text, result, model)` in `lib/analysesRepo.ts`, which runs one `INSERT INTO analyses …` with the values as parameters. If the database fails here, the user still gets the result, with a note that it wasn't saved.
+7. **Response to the browser.** The route returns `200` with `{ result, saved }`, where `saved` is the new history row. If the AI failed, it returns `500` with a friendly `{ "error": "…" }`. Technical details go only to the server log.
+8. **The screen updates.** `Analyzer.tsx` stores the result (or the error) in React state, a `finally` block turns the loading state off, and React renders the four cards or the error box. It highlights the new item and reloads **Recent Analyses** from `GET /api/analyses`.
 
 A request usually takes about 3–6 seconds, almost all of it in step 4.
 
-## Analysis history (localStorage)
+## Accounts and history (PostgreSQL)
 
-**What localStorage is.** A small key → value store built into every browser. Each website gets its own private area on the user's computer (about 5 MB). Data stays there after a refresh or a browser restart, until the user or the site deletes it. It is never sent to the server automatically. It stores **text only**, so the history list is converted to a JSON string to save it, and parsed back to read it.
+The app stores three things in a **PostgreSQL** database (hosted on Supabase). The full setup is in [DATABASE_SETUP.md](DATABASE_SETUP.md), and the reasoning behind the design is in [DATABASE_DESIGN.md](DATABASE_DESIGN.md).
 
-**What is saved.** Under one key, `ai-text-analyzer:history`, as a JSON array, newest first, with at most 5 items:
+| Table | One row is… | Key columns |
+|---|---|---|
+| `users` | one account | `id`, `email` (unique, ignoring case), `name`, `password_hash` |
+| `analyses` | one successful analysis | `id`, **`user_id` → `users.id`**, `text`, `summary`, `sentiment`, `topics`, `suggested_response`, `model`, `created_at` |
+| `sessions` | one signed-in browser | `id`, **`user_id` → `users.id`**, `token_hash`, `expires_at` |
 
-```json
-[
-  {
-    "id": "1764152520000-k3j9xa",
-    "text": "My package arrived two weeks late and the screen was cracked…",
-    "result": {
-      "summary": "The customer says their package arrived two weeks late…",
-      "sentiment": "Negative",
-      "topics": ["Late Delivery", "Damaged Item", "Refund Request"],
-      "suggestedResponse": "I'm very sorry your package arrived late and damaged…"
-    },
-    "analyzedAt": "2026-11-26T10:22:00.000Z"
-  }
-]
-```
+One user has many analyses and many sessions. Deleting a user deletes both (`ON DELETE CASCADE`). The database itself enforces the app's rules: only three sentiments, 1–5,000 characters, 1–5 topics.
 
-**How it works** (`lib/history.ts`, browser-only):
+**Signing in.**
+1. `/signup` stores a **scrypt hash** of the password, with a random salt; the password itself is never stored.
+2. `/signin` checks the password against that hash and creates a session. The browser gets a random 256-bit token in an **httpOnly cookie**, and the database keeps only its SHA-256 hash.
+3. On every request, `getCurrentUser()` in `lib/auth.ts` looks the token up to find the user.
+4. Sign-out deletes the session row, so the token stops working.
+
+**How history works:**
 
 | Action | What happens |
 |---|---|
-| **Save**, after a successful analysis | `addToHistory(text, result)` creates an item with an id and the current time, puts it first, removes an older entry with the same text, keeps the newest 5, then runs `localStorage.setItem(key, JSON.stringify(list))`. |
-| **Read**, on page load and after each change | `useHistory()` reads `localStorage.getItem(key)`, runs `JSON.parse`, and keeps only entries with the expected shape. Missing, edited or broken data gives an empty list instead of a crash. |
-| **Open** a saved item | `page.tsx` puts the saved `result` straight into the results section and the saved text back in the text box. **No request is sent**, so it's instant and free. |
-| **Delete** one item | `deleteFromHistory(id)` saves the list without that item. |
-| **Clear history** | After a confirmation, `clearHistory()` removes the key with `localStorage.removeItem(key)`. |
-| **Search, filter, sort** | `filterAndSortHistory(items, { query, sentiment, sort })` in `lib/historyFilters.ts` returns a **new** list to display. Search checks the original text and the summary, ignoring case. The filter keeps one sentiment, or All. The sort orders a copy by date. It never writes to localStorage and never calls the AI, so the saved history can't change while you search. The choices are view state inside `RecentAnalyses.tsx`. |
+| **Save**, after a successful analysis | The **server** saves it inside `POST /api/analyze` with `createAnalysis()`: `INSERT INTO analyses …`. The browser never sends a "save" request, so only real AI results can be stored. |
+| **Load** | `useHistory(view)` in `lib/history.ts` calls `GET /api/analyses?q=&sentiment=&sort=`. The route runs `listAnalyses()`: `SELECT … WHERE user_id = $1 … ORDER BY created_at … LIMIT 50`. |
+| **Search, filter, sort** | All done by the database in that same query: `text ILIKE $2 OR summary ILIKE $2`, `sentiment = $3`, `ORDER BY created_at DESC` or `ASC`. The search box waits 300 ms after you stop typing before it asks. |
+| **Open** a saved item | The list already holds the full result, so the page shows it straight away. **No AI call and no database call.** |
+| **Delete** one item | `DELETE /api/analyses/[id]` runs `DELETE … WHERE id = $1 AND user_id = $2`, so you can only delete your own. |
+| **Clear history** | After a confirmation, `DELETE /api/analyses` runs `DELETE … WHERE user_id = $1`. |
 
-**Why `useSyncExternalStore` and not `useEffect`.** Next.js renders the page on the server first, where localStorage doesn't exist. `useHistory()` uses React's `useSyncExternalStore`, which shows an empty list during that server render and then the saved list as soon as the page loads in the browser. That avoids a hydration mismatch, which happens when the server HTML and the first browser render differ. It also re-renders the page whenever the history changes, including from another open tab, through the browser's `storage` event.
+**What you see while it works:** "Loading your history…" on first load, "Updating…" while a search runs, and an error box with **Retry** if the database can't be reached. If saving fails after the AI answered, you still get the result, with a note that it wasn't saved.
 
-**The history only lives in this browser.** It isn't shared between browsers or devices, and it disappears if the user clears their site data. There is no database and no account. The plan for moving the history to a database (data model, MongoDB and SQL versions, queries, and the migration steps) is in [DATABASE_DESIGN.md](DATABASE_DESIGN.md).
+**Before the database**, history lived in the browser's localStorage: last 5 only, one browser only. [DATABASE_DESIGN.md](DATABASE_DESIGN.md#0-what-the-app-saved-before-the-database-before) describes that version and why it was replaced.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Browser["Browser"]
-        Page["app/page.tsx<br/>state + handleAnalyze()"]
-        UI["components/*<br/>input, cards, badge,<br/>loading, error"]
+        Auth["/signin · /signup<br/>components/AuthForm.tsx"]
+        App["components/Analyzer.tsx<br/>state + handlers"]
+        Hist["lib/history.ts<br/>useHistory()"]
+        UI["components/*<br/>input, cards, badge,<br/>history list, loading, error"]
     end
     subgraph Server["Next.js server"]
-        Route["POST /api/analyze<br/>app/api/analyze/route.ts"]
-        Analyzer["analyzeText()<br/>lib/analyzer.ts"]
-        Mock["mockAnalyzeText()<br/>lib/mockAnalyzer.ts"]
-        Env[".env.local<br/>OPENAI_API_KEY"]
+        Proxy["proxy.ts<br/>no cookie → /signin"]
+        Page["app/page.tsx<br/>getCurrentUser()"]
+        AuthApi["/api/auth/*"]
+        Route["POST /api/analyze"]
+        HistApi["/api/analyses"]
+        AuthLib["lib/auth.ts<br/>sessions + passwords"]
+        Analyzer["lib/analyzer.ts<br/>analyzeText()"]
+        Repo["lib/analysesRepo.ts<br/>SQL for analyses"]
+        Db["lib/db.ts<br/>pg Pool"]
     end
     OpenAI["OpenAI<br/>Responses API · gpt-5.5"]
+    PG[("PostgreSQL<br/>Supabase")]
 
-    UI -- "typing, clicks" --> Page
-    Page -- "renders" --> UI
-    Page -- "POST { text }" --> Route
-    Route -- "validated text" --> Analyzer
-    Analyzer -- "instructions + input + JSON schema" --> OpenAI
-    OpenAI -- "JSON matching the schema" --> Analyzer
-    Analyzer -. "no key set" .-> Mock
-    Env -. "read on the server only" .-> Analyzer
-    Analyzer -- "AnalysisResult" --> Route
-    Route -- "200 JSON or { error }" --> Page
+    Auth -- "email + password" --> AuthApi
+    Proxy --> Page -- "user" --> App
+    App --> UI
+    App -- "POST { text } + cookie" --> Route
+    Hist -- "GET / DELETE + cookie" --> HistApi
+    AuthApi & Route & HistApi & Page --> AuthLib
+    Route --> Analyzer -- "instructions + input + JSON schema" --> OpenAI
+    Route & HistApi --> Repo
+    AuthLib & Repo --> Db --> PG
 ```
 
 Each layer has one job, and they share one data contract, `lib/types.ts`:
@@ -136,19 +145,31 @@ Each layer has one job, and they share one data contract, `lib/types.ts`:
 | Layer | Responsibility |
 |---|---|
 | `components/*` | Display only. They receive data and callbacks as props and never fetch anything. |
-| `app/page.tsx` | Owns the page state (`text`, `isLoading`, `result`, `error`, the selected history item), runs the request flow, and connects the history actions. A Client Component (`"use client"`). |
-| `lib/history.ts` | Saves, reads, deletes and clears past analyses in localStorage. Browser-only. |
-| `lib/historyFilters.ts` | A pure function that searches, filters and sorts a copy of the history for display |
-| `app/api/analyze/route.ts` | HTTP only: parse, validate, call `analyzeText()`, and return JSON with the right status code. |
+| `components/Analyzer.tsx` | The analyzer screen. Owns the state (`text`, `isLoading`, `result`, `error`, search/filter/sort `view`, selected item), runs the analyze flow, and connects the history actions and sign-out. A Client Component (`"use client"`). |
+| `components/AuthForm.tsx` | The sign-in and sign-up form; posts to `/api/auth/signin` or `/signup`. |
+| `app/page.tsx` | A Server Component. Checks the session with `getCurrentUser()` (inside `<Suspense>`, as Cache Components requires) and renders the analyzer, or redirects to `/signin`. |
+| `proxy.ts` | A fast check before `/` loads: no session cookie at all → `/signin`. The real check is `getCurrentUser()`. |
+| `lib/history.ts` | Browser hook: loads, deletes and clears history through `/api/analyses`. Handles loading, errors and expired sessions. |
+| `app/api/*/route.ts` | HTTP only: check the session, validate input, call `lib/`, return JSON with the right status code. |
+| `lib/auth.ts` | Sign-up, sign-in, sessions. Server-only. |
+| `lib/password.ts` | scrypt password hashing (Node's built-in `crypto`). Server-only. |
+| `lib/analysesRepo.ts` | All SQL for the `analyses` table; every query is limited to one `user_id`. Server-only. |
+| `lib/db.ts` | The connection pool to PostgreSQL and the `query()` helper. Server-only. |
 | `lib/analyzer.ts` | The AI integration: prompt, schema, OpenAI client, reply clean-up and error mapping. Server-only. |
 | `lib/mockAnalyzer.ts` | A keyword-based fake analyzer, used automatically when no API key is configured. |
-| `lib/types.ts` | `AnalysisResult`, `ApiError`, `Sentiment` and `MAX_TEXT_LENGTH`, shared by the browser and server code. |
+| `lib/types.ts` | `AnalysisResult`, `HistoryItem`, `HistoryView`, `PublicUser`, limits, shared by the browser and server code. |
 
-### API route
+### API routes
 
-| Method | Path | Body | Success | Errors |
-|---|---|---|---|---|
-| `POST` | `/api/analyze` | `{ "text": string }` | `200` + `AnalysisResult` | `400` invalid JSON, empty text, or over 5,000 characters · `500` AI or server failure · `405` any method other than POST |
+| Method | Path | Signed in? | Body / query | Success | Errors |
+|---|---|---|---|---|---|
+| `POST` | `/api/auth/signup` | no | `{ email, password, name? }` | `201 { user }` + session cookie | `400` invalid input · `409` email already used · `503` database down |
+| `POST` | `/api/auth/signin` | no | `{ email, password }` | `200 { user }` + session cookie | `401` incorrect email or password · `503` |
+| `POST` | `/api/auth/signout` | — | — | `200`, session deleted, cookie removed | `503` |
+| `POST` | `/api/analyze` | **yes** | `{ text }` | `200 { result, saved, historyError? }` | `400` invalid JSON, empty or over 5,000 characters · `401` · `500` AI failure |
+| `GET` | `/api/analyses` | **yes** | `?q=&sentiment=All\|Positive\|Negative\|Neutral&sort=newest\|oldest` | `200 { items, total }` (max 50 items) | `400` invalid parameter · `401` · `503` |
+| `DELETE` | `/api/analyses/[id]` | **yes** | — | `200` | `401` · `404` not found or not yours · `503` |
+| `DELETE` | `/api/analyses` | **yes** | — | `200 { deleted }` | `401` · `503` |
 
 ## The prompt
 
@@ -197,18 +218,28 @@ const AnalysisSchema = z.object({
 });
 ```
 
-Example success (`200`):
+Example success from `POST /api/analyze` (`200`). `result` is the AI's answer, and `saved` is the row that was just stored in PostgreSQL:
 
 ```json
 {
-  "summary": "The customer reports that their headphones arrived two weeks late, with damaged packaging and a broken left ear cup, and asks for a refund or replacement.",
-  "sentiment": "Negative",
-  "topics": ["Damaged Product", "Late Delivery", "Refund Request", "Replacement Request"],
-  "suggestedResponse": "I'm sorry your headphones arrived late and damaged, especially when you needed them for your trip…"
+  "result": {
+    "summary": "The customer reports that their headphones arrived two weeks late, with damaged packaging and a broken left ear cup, and asks for a refund or replacement.",
+    "sentiment": "Negative",
+    "topics": ["Damaged Product", "Late Delivery", "Refund Request", "Replacement Request"],
+    "suggestedResponse": "I'm sorry your headphones arrived late and damaged, especially when you needed them for your trip…"
+  },
+  "saved": {
+    "id": "9f1c2b7e-4d0a-4c55-9b7e-2f1d8a6c3e10",
+    "text": "I ordered a pair of headphones two weeks ago…",
+    "result": { "…": "same as above" },
+    "analyzedAt": "2026-12-04T12:11:00.000Z"
+  }
 }
 ```
 
-Every error (`400` or `500`) has the same shape:
+If the AI answered but the database couldn't save it, `saved` is `null` and `historyError` explains why.
+
+Every error (`400`, `401`, `404`, `409`, `500` or `503`) has the same shape:
 
 ```json
 { "error": "Please enter some text to analyze." }
@@ -216,7 +247,7 @@ Every error (`400` or `500`) has the same shape:
 
 ## Getting started
 
-**Prerequisites:** Node.js 20.9 or newer (required by Next.js 16). An OpenAI API key is optional: without one, the app runs on mock results.
+**Prerequisites:** Node.js 20.9 or newer (required by Next.js 16), and a PostgreSQL database (a free Supabase project works; see [DATABASE_SETUP.md](DATABASE_SETUP.md)). An OpenAI API key is optional: without one, the app runs on mock results.
 
 ### 1. Clone and install
 
@@ -240,15 +271,30 @@ OPENAI_API_KEY=sk-proj-...
 
 `.env.local` is git-ignored and must never be committed. Don't put real keys in `.env.example`, because that file *is* committed.
 
-### 3. Run
+### 3. Set up the database
+
+Add your PostgreSQL connection string to `.env.local`, then create the tables:
+
+```bash
+# .env.local
+DATABASE_URL=postgresql://postgres.<project-id>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+```
+
+```bash
+npm run db:setup   # creates users, analyses and sessions, then runs 21 checks
+```
+
+The step-by-step guide, including where to find the connection string and how to fix common errors, is in [DATABASE_SETUP.md](DATABASE_SETUP.md).
+
+### 4. Run
 
 ```bash
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000), click **Try an example**, then **Analyze**.
+Open [http://localhost:3000](http://localhost:3000). You'll be sent to the sign-in page: click **Create an account**, then **Try an example** and **Analyze**.
 
-Next.js reads `.env.local` when the server starts. If you add or change the key while the server is running, restart it.
+Next.js reads `.env.local` when the server starts. If you add or change a value while the server is running, restart it.
 
 ## Environment variables
 
@@ -256,7 +302,7 @@ Next.js reads `.env.local` when the server starts. If you add or change the key 
 |---|---|---|---|
 | `OPENAI_API_KEY` | No (but needed for real AI) | Authenticates requests to OpenAI. Read on the server only. If it's missing, the app uses mock results and logs a warning. | (none) |
 | `OPENAI_MODEL` | No | The OpenAI model to use, so you can switch models without changing code. | `gpt-5.5` |
-| `DATABASE_URL` | Only for `npm run db:setup` | PostgreSQL connection string. Use Supabase → **Connect** → **Session pooler**. Special characters in the password must be URL-encoded, for example `@` as `%40`. The app itself doesn't use the database yet. | (none) |
+| `DATABASE_URL` | **Yes** | PostgreSQL connection string, used for accounts, sessions and history. Use Supabase → **Connect** → **Session pooler**. Special characters in the password must be URL-encoded, for example `@` as `%40`. Without it, the app shows "The database isn't configured". | (none) |
 
 None of these variables has the `NEXT_PUBLIC_` prefix, so Next.js never includes them in browser code.
 
@@ -268,11 +314,11 @@ None of these variables has the `NEXT_PUBLIC_` prefix, so Next.js never includes
 | `npm run build` | Type-check and create a production build |
 | `npm start` | Serve the production build |
 | `npm run lint` | Run ESLint |
-| `npm run db:setup` | Create the database tables from `db/schema.sql` (safe to run again), then run 18 checks on structure, relationships and rules. All test data is rolled back. |
+| `npm run db:setup` | Create the database tables from `db/schema.sql` (safe to run again), then run 21 checks on structure, relationships and rules. All test data is rolled back. |
 
 ## Testing
 
-There are no automated tests yet. The app was tested manually against the real OpenAI API, with these results:
+The project has no automated test suite in the repo yet; `npm run db:setup` includes the database checks. The AI was tested against the real OpenAI API, with these results:
 
 | Input | Result |
 |---|---|
@@ -287,38 +333,52 @@ There are no automated tests yet. The app was tested manually against the real O
 | More than 5,000 characters | Button disabled; the server also returns `400` |
 | A server started with an invalid API key | `500` with "The server's AI API key is invalid…" |
 
-The history feature was tested end to end in a real browser (Microsoft Edge, automated with Playwright). All 32 checks passed:
+The PostgreSQL integration was tested at three levels, all against the real Supabase database (test users were deleted afterwards):
+
+**1. Database (`npm run db:setup`): 21/21 checks passed.** Covered: tables, foreign keys, cascade deletes and Row Level Security; create, list, search + filter + sort, delete; and bad data refused by the database itself.
+
+**2. API (automated requests with a cookie jar): 51/51 checks passed.**
+
+| Area | Checked |
+|---|---|
+| Signed out | `/` redirects to `/signin`; every history route and `/api/analyze` return `401`, so there's no AI call for strangers |
+| Sign-up / sign-in | Bad email or short password → `400`; same email in capitals → `409`; wrong password and unknown email → the same `401` message; email with spaces/capitals still signs in; cookie is `HttpOnly` + `SameSite=Lax`; replies never contain the password or hash |
+| Saving | 3 real AI analyses each saved and returned as `saved` |
+| Retrieve / search / filter / sort | Newest and oldest first; sentiment filter; case-insensitive search in text and summary; `%` and `_` searched literally; all three combined; invalid parameters → `400`; SQL-injection-looking search is treated as plain text |
+| Isolation | User B sees none of A's analyses, can't delete them (`404`), and clearing B's history leaves A's untouched |
+| Delete / clear | Delete one → gone; again → `404`; bad id → `404`; clear deletes all of the user's rows |
+| Sessions | Sign-out deletes the session, so the old cookie stops working (`401`); the same user's other session keeps working |
+| Storage | The password is stored as a `scrypt$…` hash, not as plain text |
+
+**3. Browser (Microsoft Edge, automated with Playwright): 31/31 checks passed**, with 2 real AI calls:
 
 | Check | Result |
 |---|---|
-| Analyze new text | Appears at the top of Recent Analyses, with text, summary, sentiment, topics, reply and date/time saved |
-| Refresh the page, and open the app in a new tab | History is still there |
-| Click an older analysis | Its saved results and original text appear, and **no request** is sent to `/api/analyze` |
-| Delete one item | Removed from the list and from localStorage, and still gone after a refresh |
-| Clear history | Cancel keeps everything. OK empties the list and removes the localStorage key. |
-| 7 items in storage | Only the newest 5 are shown |
-| Broken JSON in storage | Empty history, and the page still works |
-| Phone width (375 px) | Layout stacks, with no horizontal scrolling |
+| Visit `/` signed out | Sent to the sign-in page |
+| Sign up (a short password is refused) | Lands on the analyzer with "Signed in as …" and an empty history |
+| Analyze two texts | Both appear in Recent Analyses, newest first and highlighted |
+| Refresh; sign in from a second browser | History is still there, and the same on the "other device"; a wrong password shows an error |
+| Search, sentiment filter, sort, Show all | Each one changes the list as expected |
+| Open a saved analysis | Text and results return, with no AI call |
+| Slow database | "Loading your history…" |
+| Database down | Error message with **Retry**; Retry brings the list back; a failed delete shows an error and keeps the item |
+| Delete one, clear all (Cancel and OK) | Correct, and still correct after a refresh |
+| Sign out | Back to `/signin`, and `/` is locked again |
+| Phone width (375 px) | No horizontal scrolling on the analyzer or the sign-in page |
+| Browser console | No errors |
 
-Search, filter and sort were tested the same way, with 5 seeded analyses. All 24 checks passed, with **0 AI calls**:
-
-| Check | Result |
-|---|---|
-| Type in the search box | The list updates on every keystroke. It matches the original text and the summary, ignoring case. |
-| No match | "No saved analyses match…", with a **Show all** button that resets the search and filter |
-| Positive / Negative / Neutral / All | Only that sentiment is shown, and the active pill is highlighted |
-| Newest first / Oldest first | The list is ordered by the saved date |
-| Search + filter + sort together | Combined correctly, and "Showing 2 of 5" is displayed |
-| After all of the above | The localStorage value is byte-for-byte unchanged |
-| Delete while filtered | Only that item is removed from storage |
-| Phone width (375 px) | The controls stack, with no horizontal scrolling |
-
-To check the API directly while the dev server is running:
+To check the API directly while the dev server is running, sign in first and keep the cookie:
 
 ```bash
-curl -X POST http://localhost:3000/api/analyze \
+curl -c cookies.txt -X POST http://localhost:3000/api/auth/signin \
+  -H "Content-Type: application/json" \
+  -d '{"email":"you@example.com","password":"your-password"}'
+
+curl -b cookies.txt -X POST http://localhost:3000/api/analyze \
   -H "Content-Type: application/json" \
   -d '{"text":"I love this product, the support team was fantastic!"}'
+
+curl -b cookies.txt "http://localhost:3000/api/analyses?sentiment=Positive&sort=newest"
 ```
 
 ## Error handling
@@ -338,6 +398,12 @@ curl -X POST http://localhost:3000/api/analyze \
 | Reply doesn't match the schema, or isn't JSON | `z.ZodError` / `SyntaxError` | "The AI returned an unexpected response…" |
 | Model refused, or the reply was cut off | `output_parsed` is `null` | "The AI couldn't analyze this text…" |
 | Our server can't be reached | `fetch()` throws in the browser | "Could not reach the server…" |
+| Not signed in, or the session expired | `getCurrentUser()` returns null → `401` | The page goes to `/signin` |
+| Database unreachable | `DatabaseError` in `lib/db.ts` → `503` | "Couldn't reach the database. Please try again in a moment." (history shows a **Retry** button) |
+| `DATABASE_URL` missing | `lib/db.ts` | "The database isn't configured. Add DATABASE_URL to .env.local…" |
+| Database down while saving an analysis | `/api/analyze` catches it | The result is still shown, with "This result couldn't be saved to your history…" |
+| Email already registered | Unique index → PostgreSQL error `23505` → `409` | "An account with this email already exists. Try signing in." |
+| Wrong email or password | `lib/auth.ts` → `401` | "Incorrect email or password." (the same for both, on purpose) |
 | Anything else | Route `catch` | "Something went wrong while analyzing your text…" |
 
 The OpenAI client uses a **30-second timeout** and **one automatic retry** for temporary failures. Without these, the SDK's default timeout would be 10 minutes.
@@ -352,6 +418,11 @@ The OpenAI client uses a **30-second timeout** and **one automatic retry** for t
 - **Mixed text counts as Neutral.** That keeps the categories at three, as the brief requires. A fourth "Mixed" value would be a small change to the prompt, the schema and the types.
 - **Mock fallback kept.** The original keyword-based mock lives in `lib/mockAnalyzer.ts` and runs when no key is set, so the project works for anyone who clones it.
 - **Validate in two places.** The browser check gives instant feedback. The server check is the real protection, because anyone can call `/api/analyze` directly.
+- **PostgreSQL with plain SQL (`pg`), no ORM.** Every query is visible and parameterized; there are only a handful of them. All SQL lives in `lib/auth.ts` and `lib/analysesRepo.ts`.
+- **Our own sign-in instead of an auth service.** Passwords are hashed with Node's built-in scrypt and sessions live in a `sessions` table, so every step of "how does the server know who I am?" is in the code. A hosted service (Supabase Auth, Auth.js) would add password reset and social login later.
+- **Database sessions instead of signed cookies.** Signing out deletes the row, which kills that session immediately, everywhere it was copied.
+- **The server saves results, not the browser.** `/api/analyze` saves the exact AI result, so the browser can't store fake analyses. If saving fails, the user still gets the result.
+- **Search, filter and sort run in SQL.** It works for any amount of history and only sends the browser what it shows (at most 50 rows).
 
 ## Security
 
@@ -364,21 +435,31 @@ The OpenAI client uses a **30-second timeout** and **one automatic retry** for t
 - **Prompt-injection defence.** User text is sent as `input`, separate from the `instructions`, and the instructions tell the model to treat it only as data.
 - **No error details leak.** Users see friendly messages. Raw error objects stay in the server log.
 - **Safe rendering.** AI output is rendered as plain text through React, which escapes it, so HTML or scripts in a reply are shown as text and never run.
+- **Sign-in required.** `/api/analyze` and all history routes need a valid session, so strangers can't use your OpenAI credit or anyone's data.
+- **Passwords hashed.** scrypt with a random 16-byte salt per user; verified with a constant-time comparison. Wrong email and wrong password give the same message and take the same time.
+- **Sessions.** 256-bit random tokens in an `httpOnly`, `SameSite=Lax` cookie (`Secure` in production). The database stores only a SHA-256 hash of each token. Sessions expire after 7 days; sign-out deletes them.
+- **Per-user data.** Every history query includes `user_id = $1`, taken from the session, never from the request. Deleting someone else's analysis returns `404`.
+- **No SQL injection.** All SQL uses parameters (`$1`, `$2`, …). `ILIKE` wildcards in search text are escaped.
+- **Database credentials on the server only.** `DATABASE_URL` is in `.env.local`, and `lib/db.ts`, `lib/auth.ts` and `lib/analysesRepo.ts` import `server-only`.
+- **Row Level Security.** On for all tables with no policies, so Supabase's public REST API can't read them.
 
 ### Known gaps
 
-- **No authentication or rate limiting on `/api/analyze`.** If the app is deployed publicly, anyone who finds the URL can make requests on your OpenAI account. Before deploying, add a usage limit in the OpenAI dashboard and consider sign-in or per-IP rate limiting.
+- **No limit on sign-in attempts or analyses.** Someone could guess passwords quickly, or a signed-in user could analyze without limit. Before deploying publicly, add rate limiting and a usage limit in the OpenAI dashboard.
+- **Database certificate not verified.** The connection is encrypted, but Supabase's certificate chain isn't checked (`rejectUnauthorized: false`). For production, pass Supabase's CA certificate.
+- **No password reset, password change or account deletion** yet.
 - The AI can still misread tone, especially in sarcasm or mixed text. Results are labelled "AI-generated and may contain mistakes".
-- **History is stored unencrypted in localStorage.** Anyone using the same browser profile can see past analyses. Don't analyze sensitive text on a shared computer, or use **Clear history** afterwards.
+- **Analyzed text is stored on the server.** Users can delete it at any time; a privacy notice and a retention policy would be needed for a public deployment.
 
 ## Limitations & possible improvements
 
 | Limitation | Possible improvement |
 |---|---|
-| No automated tests. Testing so far is manual. | Unit tests for the route's validation and `analyzeText()` error mapping (with a mocked OpenAI client), plus an end-to-end test of the page. |
-| No rate limiting or authentication on the API route. | Per-IP rate limiting, and/or requiring sign-in before analyzing. |
+| No automated test suite in the repo (the API and browser tests above were run separately). | Add them to the repo with a test database, and run them in CI. |
+| No rate limiting. | Per-IP and per-account limits on sign-in and `/api/analyze`. |
 | Only three sentiment values. Mixed text becomes Neutral. | Add "Mixed", or return a sentiment score alongside the label. |
-| History is per browser and limited to the last 5. | Move it to a database with user accounts. See [DATABASE_DESIGN.md](DATABASE_DESIGN.md). |
+| History shows at most 50 matches at a time. | A "Load more" button using `created_at < last seen` paging. |
+| No password reset or account settings. | Email-based reset, change password, delete account (cascade already deletes the data). |
 | The mock analyzer only understands English keywords. | It's only a fallback; real analysis handles any language the model supports. |
 | One request at a time, with no cancel button. | An `AbortController` to cancel a slow request. |
 | No "copy reply" button. | A copy-to-clipboard button on the suggested response. |
@@ -389,32 +470,47 @@ The OpenAI client uses a **30-second timeout** and **one automatic retry** for t
 ai-text-analyzer/
 ├── app/
 │   ├── api/
-│   │   └── analyze/
-│   │       └── route.ts        # POST /api/analyze: validate input, call analyzeText(), return JSON
-│   ├── globals.css             # Tailwind import, theme colours, light/dark background
-│   ├── layout.tsx              # HTML shell, fonts, page title and description
-│   └── page.tsx                # The page: state, the Analyze flow, layout
-├── db/
-│   └── schema.sql              # PostgreSQL tables: users, analyses (1-to-many), rules, index, RLS
+│   │   ├── analyze/route.ts           # POST: sign-in check → AI → save to PostgreSQL → { result, saved }
+│   │   ├── analyses/route.ts          # GET: my history (search/filter/sort in SQL) · DELETE: clear it
+│   │   ├── analyses/[id]/route.ts     # DELETE: one of my analyses
+│   │   └── auth/
+│   │       ├── signup/route.ts        # POST: create account + session
+│   │       ├── signin/route.ts        # POST: check password + session
+│   │       └── signout/route.ts       # POST: delete session + cookie
+│   ├── signin/page.tsx                # Sign-in page
+│   ├── signup/page.tsx                # Sign-up page
+│   ├── globals.css                    # Tailwind import, theme colours, light/dark background
+│   ├── layout.tsx                     # HTML shell, fonts, page title and description
+│   └── page.tsx                       # "/": checks the session (server), then shows the analyzer
 ├── components/
-│   ├── AnalysisResults.tsx     # The four result cards
-│   ├── ErrorMessage.tsx        # Error alert box
-│   ├── LoadingState.tsx        # Spinner while analyzing
-│   ├── RecentAnalyses.tsx      # The Recent Analyses list: search, filter, sort, open, delete, clear
-│   ├── SentimentBadge.tsx      # Positive / Negative / Neutral pill (normal and small sizes)
-│   └── TextInput.tsx           # Textarea, character counter, example + Analyze buttons
+│   ├── Analyzer.tsx                   # The analyzer screen: state, analyze flow, history actions, sign-out
+│   ├── AuthForm.tsx                   # Sign-in / sign-up form
+│   ├── AnalysisResults.tsx            # The four result cards
+│   ├── ErrorMessage.tsx               # Error alert box
+│   ├── LoadingState.tsx               # Spinner while analyzing
+│   ├── RecentAnalyses.tsx             # Saved analyses: search, filter, sort, open, delete, clear, loading/error
+│   ├── SentimentBadge.tsx             # Positive / Negative / Neutral pill (normal and small sizes)
+│   └── TextInput.tsx                  # Textarea, character counter, example + Analyze buttons
+├── db/
+│   └── schema.sql                     # PostgreSQL tables: users, analyses, sessions; rules, indexes, RLS
 ├── lib/
-│   ├── analyzer.ts             # OpenAI integration: prompt, schema, client, error mapping (server-only)
-│   ├── history.ts              # Analysis history in localStorage (browser-only)
-│   ├── historyFilters.ts       # Search, sentiment filter and sort (pure, never changes the saved list)
-│   ├── mockAnalyzer.ts         # Keyword-based fallback used when no API key is set
-│   └── types.ts                # Shared types and MAX_TEXT_LENGTH
-├── public/                     # Static files (default Next.js icons)
+│   ├── analyzer.ts                    # OpenAI integration (server-only)
+│   ├── analysesRepo.ts                # All SQL for the analyses table, per user (server-only)
+│   ├── auth.ts                        # Sign-up, sign-in, sessions, getCurrentUser() (server-only)
+│   ├── db.ts                          # PostgreSQL connection pool + query() (server-only)
+│   ├── history.ts                     # Browser hook: history through /api/analyses
+│   ├── http.ts                        # JSON reply helpers for API routes (server-only)
+│   ├── mockAnalyzer.ts                # Keyword-based fallback used when no API key is set
+│   ├── password.ts                    # scrypt password hashing (server-only)
+│   └── types.ts                       # Shared types and limits
+├── public/                            # Static files (default Next.js icons)
 ├── scripts/
-│   └── db-setup.mjs            # npm run db:setup: applies db/schema.sql and checks it
-├── .env.example                # Template for .env.local (no real values)
-├── AGENTS.md                   # Notes for AI coding assistants (generated by Next.js)
-├── DATABASE_DESIGN.md          # Database design, and the plan for moving history off localStorage
+│   └── db-setup.mjs                   # npm run db:setup: applies db/schema.sql and runs 21 checks
+├── proxy.ts                           # Before "/" loads: no session cookie → /signin
+├── .env.example                       # Template for .env.local (no real values)
+├── AGENTS.md                          # Notes for AI coding assistants (generated by Next.js)
+├── DATABASE_DESIGN.md                 # How the data is structured, and why
+├── DATABASE_SETUP.md                  # How to set up the database and run the app
 ├── eslint.config.mjs
 ├── next.config.ts
 ├── package.json
@@ -431,7 +527,7 @@ Versions are the installed versions from `package-lock.json`. Dev dependencies a
 | `react` / `react-dom` | 19.3.0 | The UI library and its renderer. | Required by Next.js. State (`useState`) drives the loading, result and error views. |
 | `openai` | 7.60.0 | OpenAI's official SDK. | Handles authentication, the Responses API, retries, timeouts and typed errors. Its `zodTextFormat` helper adds structured outputs. |
 | `zod` | 4.6.7 | Describes and validates data shapes. | Defines the analysis schema sent to OpenAI and validates the reply against it. |
-| `pg` | 8.23.1 | The standard PostgreSQL driver for Node.js. | Used by `npm run db:setup` to create the tables. It will also be used by the server once history moves to the database. |
+| `pg` | 8.23.1 | The standard PostgreSQL driver for Node.js. | Runs every SQL query (through a connection pool in `lib/db.ts`) and `npm run db:setup`. Password hashing uses Node's built-in `crypto`, so no auth library is needed. |
 
 <details>
 <summary><strong>Dev dependencies</strong></summary>

@@ -1,160 +1,138 @@
-// Analysis history, saved in the browser's localStorage.
+// Analysis history, loaded from OUR API, which reads it from PostgreSQL.
+// (It used to live in the browser's localStorage. See DATABASE_DESIGN.md.)
 //
-// localStorage is a small key → text store built into every browser. It's saved
-// on the user's computer (per website), survives refreshes and browser restarts,
-// and is never sent to our server. It can only store TEXT, so we convert our
-// list to a JSON string when saving (JSON.stringify) and back when reading
-// (JSON.parse).
-//
-// Everything here runs in the BROWSER only. The server has no localStorage, and
-// it never sees the history.
+// Runs in the BROWSER. It never talks to the database directly; it calls:
+//   GET    /api/analyses?q=&sentiment=&sort=   → load (search/filter/sort done in SQL)
+//   DELETE /api/analyses/<id>                  → delete one
+//   DELETE /api/analyses                       → clear all
+// The server works out WHO you are from the session cookie.
 
-import { useSyncExternalStore } from "react";
-import type { AnalysisResult, Sentiment } from "./types";
+"use client";
 
-/** One saved analysis: the original text, the AI's result, and when it ran. */
-export interface HistoryItem {
-  id: string; // unique id, used for delete and for highlighting the open item
-  text: string; // the original input text
-  result: AnalysisResult; // summary, sentiment, topics, suggestedResponse
-  analyzedAt: string; // date and time, as an ISO string, e.g. "2026-11-26T14:05:00.000Z"
-}
+import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import type { HistoryItem, HistoryPage, HistoryView } from "./types";
 
-const STORAGE_KEY = "ai-text-analyzer:history"; // the "name" our data is saved under
-export const MAX_HISTORY = 5; // keep only the five most recent analyses
+const SEARCH_DELAY_MS = 300; // wait until the user pauses typing before searching
 
-const EMPTY: HistoryItem[] = []; // one shared empty list (React needs a stable value)
+/** A failed request, with a message that's safe to show. */
+class HistoryError extends Error {}
+/** The server answered 401: the session expired or the user signed out elsewhere. */
+class SignedOutError extends HistoryError {}
 
-// ─── Reading ───────────────────────────────────────────────────────────────
-
-/** Read the raw saved text. Returns null if nothing is saved or storage is blocked. */
-function readRaw(): string | null {
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  let response: Response;
   try {
-    return window.localStorage.getItem(STORAGE_KEY);
-  } catch {
-    return null; // e.g. some private-browsing modes block storage
-  }
-}
-
-const SENTIMENTS: Sentiment[] = ["Positive", "Negative", "Neutral"];
-
-/** Check that something loaded from storage really looks like a HistoryItem. */
-function isHistoryItem(value: unknown): value is HistoryItem {
-  const v = value as HistoryItem;
-  return (
-    typeof v === "object" && v !== null &&
-    typeof v.id === "string" &&
-    typeof v.text === "string" &&
-    typeof v.analyzedAt === "string" &&
-    typeof v.result === "object" && v.result !== null &&
-    typeof v.result.summary === "string" &&
-    SENTIMENTS.includes(v.result.sentiment) &&
-    Array.isArray(v.result.topics) &&
-    typeof v.result.suggestedResponse === "string"
-  );
-}
-
-/** Turn the saved text back into a list. Bad or edited data is ignored, never a crash. */
-function parse(raw: string | null): HistoryItem[] {
-  if (!raw) return EMPTY;
-  try {
-    const data: unknown = JSON.parse(raw);
-    if (!Array.isArray(data)) return EMPTY;
-    return data.filter(isHistoryItem).slice(0, MAX_HISTORY);
-  } catch {
-    return EMPTY; // not valid JSON (for example, edited by hand)
-  }
-}
-
-// React may ask for the history many times per render, so only re-parse the
-// JSON when the saved text has actually changed.
-let cachedRaw: string | null = null;
-let cachedItems: HistoryItem[] = EMPTY;
-
-function getSnapshot(): HistoryItem[] {
-  const raw = readRaw();
-  if (raw !== cachedRaw) {
-    cachedRaw = raw;
-    cachedItems = parse(raw);
-  }
-  return cachedItems;
-}
-
-// On the server (and during the first render in the browser) there is no
-// localStorage, so the history starts empty and fills in right after the page loads.
-function getServerSnapshot(): HistoryItem[] {
-  return EMPTY;
-}
-
-// ─── Telling React when the history changes ────────────────────────────────
-
-const listeners = new Set<() => void>();
-
-function subscribe(onChange: () => void): () => void {
-  listeners.add(onChange);
-  // The "storage" event fires when ANOTHER tab of this site changes localStorage,
-  // so the history also stays in sync across open tabs.
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === STORAGE_KEY || e.key === null) onChange();
-  };
-  window.addEventListener("storage", onStorage);
-  return () => {
-    listeners.delete(onChange);
-    window.removeEventListener("storage", onStorage);
-  };
-}
-
-/**
- * React hook: the current history list, newest first.
- * The component re-renders automatically whenever the history changes.
- */
-export function useHistory(): HistoryItem[] {
-  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-}
-
-// ─── Writing ───────────────────────────────────────────────────────────────
-
-function write(items: HistoryItem[]): void {
-  try {
-    if (items.length > 0) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-    } else {
-      window.localStorage.removeItem(STORAGE_KEY);
-    }
+    response = await fetch(url, init);
   } catch (err) {
-    // Storage full or blocked: the app keeps working, history just isn't saved.
-    console.warn("Could not save analysis history:", err);
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new HistoryError("Couldn't reach the server. Check your connection and try again.");
   }
-  listeners.forEach((notify) => notify()); // tell React to re-read
+  if (response.status === 401) throw new SignedOutError("Please sign in again.");
+
+  const data: unknown = await response.json().catch(() => null);
+  const serverError =
+    typeof data === "object" && data !== null && "error" in data ? String(data.error) : null;
+  if (!response.ok || data === null || serverError) {
+    throw new HistoryError(serverError ?? "Unexpected server response.");
+  }
+  return data as T;
 }
 
-function makeId(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+function toUrl(view: HistoryView): string {
+  const params = new URLSearchParams({ sort: view.sort });
+  if (view.query.trim()) params.set("q", view.query.trim());
+  if (view.sentiment !== "All") params.set("sentiment", view.sentiment);
+  return `/api/analyses?${params}`;
 }
 
 /**
- * Save a successful analysis at the top of the history.
- * If the same text was analyzed before, the older copy is replaced.
- * Only the newest MAX_HISTORY items are kept.
+ * React hook: the signed-in user's history for the current search/filter/sort.
+ * Re-fetches whenever `view` changes (search after a short pause) or reload() is called.
  */
-export function addToHistory(text: string, result: AnalysisResult): HistoryItem {
-  const item: HistoryItem = {
-    id: makeId(),
-    text,
-    result,
-    analyzedAt: new Date().toISOString(),
+export function useHistory(view: HistoryView) {
+  const router = useRouter();
+  // Signed out (session expired)? Go to the sign-in page.
+  const handleSignedOut = useCallback(
+    (err: unknown) => {
+      if (err instanceof SignedOutError) {
+        router.replace("/signin");
+        router.refresh();
+      }
+    },
+    [router],
+  );
+
+  // The search text the server should use: lags behind typing by SEARCH_DELAY_MS.
+  const [debouncedQuery, setDebouncedQuery] = useState(view.query);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(view.query), SEARCH_DELAY_MS);
+    return () => clearTimeout(timer); // typed again → restart the wait
+  }, [view.query]);
+
+  const [version, setVersion] = useState(0); // bump to force a reload
+  const url = toUrl({ ...view, query: debouncedQuery });
+  const requestKey = `${url}#${version}`;
+
+  // What the last finished request returned, and which request that was.
+  const [state, setState] = useState<{
+    key: string | null;
+    page: HistoryPage | null;
+    error: string | null;
+  }>({ key: null, page: null, error: null });
+
+  useEffect(() => {
+    const controller = new AbortController(); // cancels this request if a newer one starts
+    request<HistoryPage>(url, { signal: controller.signal })
+      .then((page) => setState({ key: requestKey, page, error: null }))
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        handleSignedOut(err);
+        const message = err instanceof HistoryError ? err.message : "Couldn't load your history.";
+        setState((s) => ({ key: requestKey, page: s.page, error: message }));
+      });
+    return () => controller.abort();
+  }, [url, requestKey, handleSignedOut]);
+
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
+
+  /** Run a DELETE request, then reload the list. Throws a HistoryError with a friendly message. */
+  const mutate = useCallback(
+    async (url: string) => {
+      try {
+        await request(url, { method: "DELETE" });
+      } catch (err) {
+        handleSignedOut(err);
+        throw err;
+      }
+      reload();
+    },
+    [reload, handleSignedOut],
+  );
+
+  /** DELETE one analysis. */
+  const remove = useCallback(
+    (id: string) => mutate(`/api/analyses/${encodeURIComponent(id)}`),
+    [mutate],
+  );
+
+  /** DELETE all analyses. */
+  const clear = useCallback(() => mutate("/api/analyses"), [mutate]);
+
+  return {
+    items: state.page?.items ?? ([] as HistoryItem[]),
+    total: state.page?.total ?? 0,
+    // Loading = the newest request hasn't finished yet (or the user is mid-typing).
+    isLoading: state.key !== requestKey || debouncedQuery !== view.query,
+    isFirstLoad: state.page === null && state.error === null,
+    error: state.key === requestKey ? state.error : null,
+    reload,
+    remove,
+    clear,
   };
-  const others = getSnapshot().filter((h) => h.text !== text);
-  write([item, ...others].slice(0, MAX_HISTORY));
-  return item;
 }
 
-/** Remove one saved analysis. */
-export function deleteFromHistory(id: string): void {
-  write(getSnapshot().filter((h) => h.id !== id));
-}
-
-/** Remove all saved analyses. */
-export function clearHistory(): void {
-  write([]);
+/** Turn any thrown value into a message for the user. */
+export function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof HistoryError ? err.message : fallback;
 }

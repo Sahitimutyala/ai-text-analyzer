@@ -57,6 +57,11 @@ const client = process.env.OPENAI_API_KEY
   ? new OpenAI({ timeout: 30_000, maxRetries: 1 })
   : null;
 
+/** Which model analyzeText() uses, saved with each analysis ("mock" when there's no key). */
+export function currentModel(): string {
+  return client ? MODEL : "mock";
+}
+
 export async function analyzeText(text: string): Promise<AnalysisResult> {
   if (!client) {
     console.warn("OPENAI_API_KEY is not set. Using mock analysis. Add it to .env.local.");
